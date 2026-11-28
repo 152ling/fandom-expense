@@ -198,7 +198,9 @@ export async function saveData() {
             showToast(t('toast_saved'));//已成功儲存並同步
         } catch (error) {
             console.error("儲存失敗：", error);
-            showToast(t('toast_save_error')); //"儲存發生錯誤，請檢查輸入內容"
+            showToast(error?.code
+                ? "雲端同步失敗，紀錄僅暫存於本機"
+                : error?.message || t('toast_save_error'));
         } finally {
             isSaving = false; // 關鎖
         }
@@ -415,13 +417,19 @@ export  async function handleDelete(e, type, id) {
                         const remainingTags = new Set(state.expenses.flatMap(ex => ex.tags || []));
                         state.selectedTags = state.selectedTags.filter(t => remainingTags.has(t));
                     }
-                    if (window.cloud) window.cloud.sync(state.expenses, state.wishlist);
+                    if (window.cloud) {
+                        await window.cloud.sync(
+                            state.expenses,
+                            state.wishlist,
+                            { allowEmpty: state.expenses.length === 0 && state.wishlist.length === 0 }
+                        );
+                    }
                     
                     renderContent();
                     showToast(t('toast_deleted')); //已成功刪除紀錄
                 } catch (error) {
                     console.error("刪除失敗：", error);
-                    showToast(t('toast_delete_error')); //刪除過程發生錯誤，請稍後再試
+                    showToast(error?.code ? t('toast_delete_error') : error?.message || t('toast_delete_error'));
                 }
             }
         }
@@ -488,24 +496,27 @@ export async function triggerDeleteFromAction() {
             closeActionModal();
 
             // 4. 即時回饋 Toast
-            const toastMsg = '狀態已更新為「已取貨」！';
-            if (window.showToast) {
-                window.showToast(toastMsg, "success");
-            } else {
-                alert(toastMsg);
-            }
-
             // 5. 異步同步至雲端（不卡 UI 渲染）
+            let syncFailed = false;
             if (window.cloud && window.cloud.sync) {
                 try {
                     await window.cloud.sync(state.expenses, state.wishlist);
                 } catch (e) {
                     console.error("更新失敗，請稍後在試:", e);
+                    syncFailed = true;
                 }
             }
 
             // 6. 重新渲染畫面
             renderContent();
+            const toastMsg = syncFailed
+                ? "狀態已在本機更新，但雲端同步失敗"
+                : '狀態已更新為「已取貨」！';
+            if (window.showToast) {
+                window.showToast(toastMsg, syncFailed ? "error" : "success");
+            } else {
+                alert(toastMsg);
+            }
         
         }
         

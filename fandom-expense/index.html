@@ -565,7 +565,7 @@
 
     import { initializeApp } from "https://www.gstatic.com/firebasejs/12.16.0/firebase-app.js";
     import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut, browserLocalPersistence,setPersistence} from "https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js";
-    import { getFirestore, doc, setDoc, getDoc,getDocFromServer } from "https://www.gstatic.com/firebasejs/12.16.0/firebase-firestore.js";
+    import { getFirestore, doc, setDoc, getDocFromServer,getDocsFromServer, collection, deleteDoc, runTransaction, serverTimestamp, query, where, documentId, Timestamp } from "https://www.gstatic.com/firebasejs/12.16.0/firebase-firestore.js";
     import { getStorage, ref, uploadBytes, getDownloadURL, deleteObject, listAll} from "https://www.gstatic.com/firebasejs/12.16.0/firebase-storage.js";
     import { getAnalytics,logEvent } from "https://www.gstatic.com/firebasejs/12.16.0/firebase-analytics.js";
 
@@ -590,6 +590,10 @@
     const db = getFirestore(app);
     const storage = getStorage(app);
     let isExplicitLogin = false; // 標記這次驗證狀態改變是否來自使用者主動點擊登入
+    let syncQueue = Promise.resolve();
+    let queuedSyncCount = 0;
+    // Keep old chunk versions long enough for reads that started before a version switch.
+    const chunkVersionRetentionMs = 5 * 60 * 1000; // 下次同步前的舊版本保留 5 分鐘
 
     window.cloud = {
         login: async () => {
@@ -693,29 +697,247 @@
                 return -1;
             }
         },
-        sync: async (expenses, wishlist) => {
-            if (!auth.currentUser || auth.currentUser.isAnonymous) return;
+        sync: (expenses, wishlist, { allowEmpty = false } = {}) => {
+            const user = auth.currentUser;
+            if (!user || user.isAnonymous) return Promise.resolve();
+
+            const expensesSnapshot = JSON.parse(JSON.stringify(expenses || []));
+            const wishlistSnapshot = JSON.parse(JSON.stringify(wishlist || []));
+            const catOrderSnapshot = JSON.parse(JSON.stringify(state.catOrder || {}));
+            queuedSyncCount++;
+            state.hasPendingCloudChanges = true;
             try {
-                // 修正：路徑增加 'main' 使其變為偶數對 (6層)
-                const userDoc = doc(db, 'artifacts', appId, 'users', auth.currentUser.uid, 'userData', 'main');
-                const snap = await getDoc(userDoc);
-                const existing = snap.exists() ? snap.data() : null;
-                if (existing && (existing.expenses?.length > 0 || existing.wishlist?.length > 0)) {
-                    if ((!expenses || expenses.length === 0) && (!wishlist || wishlist.length === 0)) {
+                localStorage.setItem('fe_v11_syncPending', 'true');
+            } catch (error) {
+                queuedSyncCount--;
+                throw error;
+            }
+
+            const syncTask = syncQueue.then(async () => {
+                try {
+                    const uid = user.uid;
+                    const userDoc = doc(db, 'artifacts', appId, 'users', uid, 'userData', 'main');
+                    const snap = await getDocFromServer(userDoc);
+                    const existing = snap.exists() ? snap.data() : null;
+                    const expectedVersion = existing?.activeVersion || null;
+                    const existingExpenseCount = existing?.chunked
+                        ? (existing.expenseChunkCount || 0)
+                        : (existing?.expenses?.length || 0);
+                    const existingWishlistCount = existing?.chunked
+                        ? (existing.wishlistChunkCount || 0)
+                        : (existing?.wishlist?.length || 0);
+
+                    if (
+                        existing &&
+                        (existingExpenseCount > 0 || existingWishlistCount > 0) &&
+                        expensesSnapshot.length === 0 &&
+                        wishlistSnapshot.length === 0 &&
+                        !allowEmpty
+                    ) {
                         console.warn("偵測到即將用空資料覆蓋雲端，已阻止 sync");
-                        return;
+                        throw new Error("雲端已有資料，為避免誤刪，本次空資料同步已取消");
                     }
+
+                    const makeChunks = (items) => {
+                        const chunks = [];
+                        let current = [];
+                        let currentSize = 2;
+                        for (const item of items) {
+                            const itemSize = new Blob([JSON.stringify(item)]).size;
+                            if (itemSize > 700 * 1024) {
+                                throw new Error("單筆資料超過安全大小，無法同步至雲端");
+                            }
+                            if (current.length > 0 && currentSize + itemSize > 700 * 1024) {
+                                chunks.push(current);
+                                current = [];
+                                currentSize = 2;
+                            }
+                            current.push(item);
+                            currentSize += itemSize + 1;
+                        }
+                        if (current.length > 0) chunks.push(current);
+                        return chunks;
+                    };
+
+                    const expenseChunks = makeChunks(expensesSnapshot);
+                    const wishlistChunks = makeChunks(wishlistSnapshot);
+                    const expenseChunkCount = expenseChunks.length;
+                    const wishlistChunkCount = wishlistChunks.length;
+                    const version = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+                    const expenseCollection = collection(db, 'artifacts', appId, 'users', uid, 'userData', 'main', 'expenseChunks');
+                    const wishlistCollection = collection(db, 'artifacts', appId, 'users', uid, 'userData', 'main', 'wishlistChunks');
+
+                    console.log("同步中，將本機資料寫入雲端...");
+                    for (let i = 0; i < expenseChunkCount; i++) {
+                        await setDoc(doc(expenseCollection, `${version}_${i}`), {
+                            index: i,
+                            createdAt: serverTimestamp(),
+                            items: expenseChunks[i]
+                        });
+                    }
+                    for (let i = 0; i < wishlistChunkCount; i++) {
+                        await setDoc(doc(wishlistCollection, `${version}_${i}`), {
+                            index: i,
+                            createdAt: serverTimestamp(),
+                            items: wishlistChunks[i]
+                        });
+                    }
+
+                    const versionQuery = (targetCollection) => query(
+                        targetCollection,
+                        where(documentId(), '>=', `${version}_`),
+                        where(documentId(), '<', `${version}_\uf8ff`)
+                    );
+                    const [writtenExpenseDocs, writtenWishlistDocs] = await Promise.all([
+                        getDocsFromServer(versionQuery(expenseCollection)),
+                        getDocsFromServer(versionQuery(wishlistCollection))
+                    ]);
+                    const stableSerialize = (value) => {
+                        if (Array.isArray(value)) {
+                            return `[${value.map(stableSerialize).join(',')}]`;
+                        }
+                        if (value && typeof value === 'object') {
+                            return `{${Object.keys(value).sort()
+                                .map(key => `${JSON.stringify(key)}:${stableSerialize(value[key])}`)
+                                .join(',')}}`;
+                        }
+                        return JSON.stringify(value);
+                    };
+                    const verifyChunks = (snapshot, expectedChunks, kind) => {
+                        const written = new Map(snapshot.docs
+                            .filter(chunk => chunk.id.startsWith(`${version}_`))
+                            .map(chunk => [chunk.id, chunk.data()]));
+                        if (written.size !== expectedChunks.length) {
+                            throw new Error(`${kind}分片寫入驗證失敗`);
+                        }
+                        expectedChunks.forEach((items, index) => {
+                            const chunk = written.get(`${version}_${index}`);
+                            if (
+                                !chunk ||
+                                chunk.index !== index ||
+                                !Array.isArray(chunk.items) ||
+                                stableSerialize(chunk.items) !== stableSerialize(items)
+                            ) {
+                                throw new Error(`${kind}分片寫入驗證失敗`);
+                            }
+                        });
+                    };
+                    verifyChunks(writtenExpenseDocs, expenseChunks, '消費資料');
+                    verifyChunks(writtenWishlistDocs, wishlistChunks, '願望清單');
+
+                    const committed = await runTransaction(db, async (transaction) => {
+                        const currentSnap = await transaction.get(userDoc);
+                        const currentVersion = currentSnap.exists()
+                            ? (currentSnap.data().activeVersion || null)
+                            : null;
+                        if (currentVersion !== expectedVersion) return false;
+
+                        transaction.set(userDoc, {
+                            catOrder: catOrderSnapshot,
+                            chunked: true,
+                            activeVersion: version,
+                            expenseChunkCount,
+                            wishlistChunkCount
+                        }, { merge: true });
+                        return true;
+                    });
+
+                    if (!committed) {
+                        throw new Error("雲端資料已由其他裝置更新，請重新整理後再試");
+                    }
+
+                    try {
+                        const expiredBefore = Timestamp.fromMillis(Date.now() - chunkVersionRetentionMs);
+                        const expiredQuery = (targetCollection) => query(
+                            targetCollection,
+                            where('createdAt', '<', expiredBefore)
+                        );
+                        const [expiredExpenseDocs, expiredWishlistDocs] = await Promise.all([
+                            getDocsFromServer(expiredQuery(expenseCollection)),
+                            getDocsFromServer(expiredQuery(wishlistCollection))
+                        ]);
+                        await Promise.all([
+                            ...expiredExpenseDocs.docs.map(chunk => deleteDoc(chunk.ref)),
+                            ...expiredWishlistDocs.docs.map(chunk => deleteDoc(chunk.ref))
+                        ]);
+                    } catch (cleanupError) {
+                        console.warn("新版本已同步，過期分片清理失敗", cleanupError);
+                    }
+                    queuedSyncCount--;
+                    if (queuedSyncCount === 0) {
+                        state.hasPendingCloudChanges = false;
+                        try {
+                            localStorage.removeItem('fe_v11_syncPending');
+                        } catch (storageError) {
+                            console.warn("本機同步狀態標記清理失敗", storageError);
+                        }
+                    }
+                } catch (error) {
+                    queuedSyncCount--;
+                    throw error;
                 }
-                console.log("同步中，將本機資料寫入雲端...");
-                await setDoc(userDoc, { expenses, wishlist, catOrder: state.catOrder }, { merge: true });
-            } catch (e) { console.error("Sync failed:", e); }
+            });
+
+            syncQueue = syncTask.catch(() => {});
+            return syncTask;
         },
         pull: async () => {
-            if (!auth.currentUser || auth.currentUser.isAnonymous) return null;
-            // 修正：路徑必須與 sync 一致
-            const userDoc = doc(db, 'artifacts', appId, 'users', auth.currentUser.uid, 'userData', 'main');
+            const user = auth.currentUser;
+            if (!user || user.isAnonymous) return null;
+            const uid = user.uid;
+            const userDoc = doc(db, 'artifacts', appId, 'users', uid, 'userData', 'main');
             const snap = await getDocFromServer(userDoc); // 強制打伺服器，離線會直接 reject
-            return snap.exists() ? snap.data() : null;
+            if (!snap.exists()) return null;
+
+            const data = snap.data();
+            if (!data.chunked) return data;
+
+            const expenseCollection = collection(db, 'artifacts', appId, 'users', uid, 'userData', 'main', 'expenseChunks');
+            const wishlistCollection = collection(db, 'artifacts', appId, 'users', uid, 'userData', 'main', 'wishlistChunks');
+            const versionQuery = (targetCollection) => {
+                if (!data.activeVersion) return targetCollection;
+                return query(
+                    targetCollection,
+                    where(documentId(), '>=', `${data.activeVersion}_`),
+                    where(documentId(), '<', `${data.activeVersion}_\uf8ff`)
+                );
+            };
+            const [expenseDocs, wishlistDocs] = await Promise.all([
+                getDocsFromServer(versionQuery(expenseCollection)),
+                getDocsFromServer(versionQuery(wishlistCollection))
+            ]);
+
+            const readChunks = (snapshot, count, kind) => {
+                if (!Number.isInteger(count) || count < 0) {
+                    throw new Error(`${kind}分片數量無效`);
+                }
+
+                const chunks = snapshot.docs
+                    .filter(chunk => data.activeVersion
+                        ? chunk.id.startsWith(`${data.activeVersion}_`)
+                        : /^\d+$/.test(chunk.id))
+                    .map(chunk => {
+                        const separator = chunk.id.lastIndexOf('_');
+                        const index = Number(data.activeVersion ? chunk.id.slice(separator + 1) : chunk.id);
+                        const chunkData = chunk.data();
+                        const items = chunkData.items;
+                        if (!Number.isInteger(index) || chunkData.index !== index || !Array.isArray(items)) {
+                            throw new Error(`${kind}分片格式錯誤`);
+                        }
+                        return { index, items };
+                    })
+                    .sort((a, b) => a.index - b.index);
+
+                if (chunks.length !== count || chunks.some((chunk, index) => chunk.index !== index)) {
+                    throw new Error(`${kind}分片不完整，預期 ${count} 份，實際 ${chunks.length} 份`);
+                }
+                return chunks.flatMap(chunk => chunk.items);
+            };
+
+            const expenses = readChunks(expenseDocs, data.expenseChunkCount, '消費資料');
+            const wishlist = readChunks(wishlistDocs, data.wishlistChunkCount, '願望清單');
+
+            return { ...data, expenses, wishlist };
             
         }
     };
@@ -726,7 +948,10 @@
 
         
         if (state.user) {
-            if (isExplicitLogin) {
+            if (state.hasPendingCloudChanges) {
+                isExplicitLogin = false;
+                showToast("偵測到尚未同步的本機資料，已保留本機內容，請重新儲存以重試同步");
+            } else if (isExplicitLogin) {
                 // --- 情境一：使用者剛剛主動登入，才執行合流（含本機未同步資料的搶救）---
                 const localExpensesArr = state.expenses || [];
                 const localWishlistArr = state.wishlist || [];
@@ -740,7 +965,9 @@
                     pullFailed = true;
                 }
 
-                if (pullFailed) {
+                if (state.hasPendingCloudChanges) {
+                    showToast("偵測到尚未同步的本機資料，已保留本機內容，請重新儲存以重試同步");
+                } else if (pullFailed) {
                     showToast("雲端連線異常，目前顯示的是本機快取資料");
                 } else if (data) {
                     const cloudExpenses = data.expenses || [];
@@ -799,12 +1026,14 @@
                     data = await window.cloud.pull();
                 } catch (e) {
                     console.error("雲端讀取失敗，本次使用本機快取資料", e);
-                    showToast("雲端連線異常，目前顯示的是本機快取資料");
+                    showToast("雲端資料讀取或完整性驗證失敗，已保留本機資料");
                     renderContent();
                     return; // 讀取失敗，直接用本機資料渲染，不覆寫、不同步
                 }
 
-                if (data) {
+                if (state.hasPendingCloudChanges) {
+                    showToast("偵測到尚未同步的本機資料，已保留本機內容，請重新儲存以重試同步");
+                } else if (data) {
                     state.expenses = data.expenses || state.expenses;
                     state.wishlist = data.wishlist || state.wishlist;
                     state.catOrder = data.catOrder || state.catOrder;
@@ -847,6 +1076,53 @@
         //     }, 800);
         // }
     });
+
+    let wasAppHidden = document.visibilityState === 'hidden';
+    let isRefreshingFromCloud = false;
+
+    async function refreshCloudData() {
+        if (
+            !state.user ||
+            isRefreshingFromCloud ||
+            state.addModalOpen ||
+            state.hasPendingCloudChanges
+        ) return;
+
+        isRefreshingFromCloud = true;
+        try {
+            const data = await window.cloud.pull();
+            if (state.hasPendingCloudChanges || state.addModalOpen) return;
+            if (!data) return;
+
+            state.expenses = data.expenses || [];
+            state.wishlist = data.wishlist || [];
+            state.catOrder = data.catOrder || state.catOrder;
+
+            localStorage.setItem('fe_v11_expenses', JSON.stringify(state.expenses));
+            localStorage.setItem('fe_v11_wishlist', JSON.stringify(state.wishlist));
+            localStorage.setItem('fe_v11_catOrder', JSON.stringify(state.catOrder));
+            renderContent();
+        } catch (error) {
+            console.error("返回前景時雲端資料重新整理失敗", error);
+            showToast("雲端資料讀取或完整性驗證失敗，已保留本機資料");
+        } finally {
+            isRefreshingFromCloud = false;
+        }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+            wasAppHidden = true;
+        } else if (wasAppHidden) {
+            wasAppHidden = false;
+            refreshCloudData();
+        }
+    });
+
+    window.addEventListener('pageshow', (event) => {
+        if (event.persisted) refreshCloudData();
+    });
+
     window.onerror = function (message, source, lineno, colno, error) {
         // 排除已知、不需要記錄的錯誤
         if (

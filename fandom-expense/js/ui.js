@@ -1752,7 +1752,7 @@ let lastSubPage = null;
         }
 
         const reader = new FileReader();
-        reader.onload = (e) => {
+        reader.onload = async (e) => {
             try {
                 const workbook = XLSX.read(new Uint8Array(e.target.result), { type: 'array' });
                 if (!workbook.SheetNames.includes("消費清單")) {
@@ -1854,9 +1854,19 @@ let lastSubPage = null;
                 if (importedData.length > 0) {
                     state.expenses = importedData;
                     localStorage.setItem('fe_v11_expenses', JSON.stringify(state.expenses));
-                    if (window.cloud) window.cloud.sync(state.expenses, state.wishlist);
+                    let syncFailed = false;
+                    if (window.cloud) {
+                        try {
+                            await window.cloud.sync(state.expenses, state.wishlist);
+                        } catch (syncError) {
+                            console.error("匯入後雲端同步失敗", syncError);
+                            syncFailed = true;
+                        }
+                    }
                     renderContent();
-                    showToast(t('toast_import_success', { n: importedData.length }));
+                    showToast(syncFailed
+                        ? "資料已匯入本機，但雲端同步失敗"
+                        : t('toast_import_success', { n: importedData.length }));
                 }
             } catch (err) {
                 console.error(err); 
@@ -2604,5 +2614,4 @@ window.toggleMultiItemMode=toggleMultiItemMode;
 window.addMultiItemRow=addMultiItemRow;
 window.calculateTotal=calculateTotal;
 window.removeMultiItemRow=removeMultiItemRow;
-
 

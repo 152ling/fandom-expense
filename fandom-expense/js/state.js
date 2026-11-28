@@ -29,6 +29,7 @@
             editingId: null,
             actionTarget: { type: null, id: null },
             user: null,
+            hasPendingCloudChanges: localStorage.getItem('fe_v11_syncPending') === 'true',
             hideAmount: JSON.parse(localStorage.getItem('fe_v11_hideAmount')) || false, //總金額隱藏狀態
             reportType: 'expense',
             categorySet: localStorage.getItem('fe_cat_set') || 'categories', //若無預設則kpop模式
