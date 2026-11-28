@@ -11,7 +11,10 @@ import { t } from './i18n.js';
 let isSaving = false;
 
 export async function saveData() {
-        if (isSaving) return; // 防止重複點擊
+        if (isSaving) { //上一筆資料仍在儲存與同步，請稍後再試。避免讓使用者無聲卡
+            showToast(t('toast_save_in_progress'));
+            return;
+        }
         try {
             const n = document.getElementById('m-t-l')?.value; 
             const pVal = document.getElementById('m-u-p')?.value; 

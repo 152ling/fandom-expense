@@ -1305,7 +1305,7 @@ let lastSubPage = null;
                     <div onclick="state.subPage = 'version'; renderContent();trackPageView('version');" class="flex items-center justify-between p-5 custom-hover cursor-pointer ">
                         <div class="flex items-center gap-4 text-brand">
                             <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="settings_version" class="font-bold text-slate-700">版本說明</span></div>
-                        <div class="flex items-center gap-2"><span class="text-[10px] text-slate-300 font-mono text-right">v15.5</span><span>▶</span></div>
+                        <div class="flex items-center gap-2"><span class="text-[10px] text-slate-300 font-mono text-right">v15.6</span><span>▶</span></div>
                     </div>
                 </div>
                 <div data-i18n="settings_privacy" onclick="state.subPage = 'privacy'; renderContent();trackPageView('privacy');" class="mt-6 flex justify-center font-bold text-xs text-slate-400 item-center text-center underline cursor-pointer">隱私權政策</div>
